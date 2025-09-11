@@ -1,0 +1,417 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Complete infrastructure for AI Chatbots deployment on AWS'
+
+# ============================================
+# PARAMETERS
+# ============================================
+Parameters:
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Name of existing EC2 KeyPair for SSH access
+    ConstraintDescription: Must be the name of an existing EC2 KeyPair
+
+  InstanceType:
+    Type: String
+    Default: t2.micro
+    AllowedValues:
+      - t2.micro
+      - t2.small
+      - t2.medium
+      - t3.micro
+      - t3.small
+    Description: EC2 instance type (t2.micro is free tier eligible)
+
+  YourIPAddress:
+    Type: String
+    Description: Your IP address for SSH access (e.g., 203.0.113.0/32)
+    AllowedPattern: '^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/([0-9]|[1-2][0-9]|3[0-2])$'
+    ConstraintDescription: Must be a valid IP CIDR range (x.x.x.x/32)
+
+  AnthropicAPIKey:
+    Type: String
+    NoEcho: true
+    Description: Your Anthropic API key (will be stored securely)
+    MinLength: 20
+
+  OpenAIAPIKey:
+    Type: String
+    NoEcho: true
+    Description: Your OpenAI API key (optional, for embeddings)
+    Default: ''
+
+# ============================================
+# MAPPINGS
+# ============================================
+Mappings:
+  RegionMap:
+    us-east-1:
+      AMI: ami-0c02fb55731490381  # Ubuntu 22.04 LTS
+    us-west-2:
+      AMI: ami-0352d5a37fb4f603f
+    eu-west-1:
+      AMI: ami-0f29c8402f8cce65c
+    ap-southeast-1:
+      AMI: ami-0fed77069cd5a6d6c
+
+# ============================================
+# RESOURCES
+# ============================================
+Resources:
+
+  # ============================================
+  # VPC and Networking
+  # ============================================
+  ChatbotVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags:
+        - Key: Name
+          Value: ChatbotVPC
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ChatbotVPC
+      CidrBlock: 10.0.1.0/24
+      MapPublicIpOnLaunch: true
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: ChatbotPublicSubnet
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: ChatbotIGW
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref ChatbotVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ChatbotVPC
+      Tags:
+        - Key: Name
+          Value: ChatbotPublicRouteTable
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  # ============================================
+  # Security Group
+  # ============================================
+  ChatbotSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Security group for AI Chatbot instances
+      VpcId: !Ref ChatbotVPC
+      SecurityGroupIngress:
+        # SSH access from your IP
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref YourIPAddress
+        # HTTP access
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        # HTTPS access
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        # Chatbot ports
+        - IpProtocol: tcp
+          FromPort: 8001
+          ToPort: 8003
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: ChatbotSecurityGroup
+
+  # ============================================
+  # IAM Role for EC2
+  # ============================================
+  ChatbotEC2Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: ChatbotS3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::${ChatbotBackupBucket}/*'
+                  - !Sub 'arn:aws:s3:::${ChatbotBackupBucket}'
+        - PolicyName: ChatbotSecretsAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref ChatbotAPIKeys
+      Tags:
+        - Key: Name
+          Value: ChatbotEC2Role
+
+  ChatbotInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref ChatbotEC2Role
+
+  # ============================================
+  # Secrets Manager for API Keys
+  # ============================================
+  ChatbotAPIKeys:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: chatbot-api-keys
+      Description: API keys for chatbot services
+      SecretString: !Sub |
+        {
+          "anthropic_key": "${AnthropicAPIKey}",
+          "openai_key": "${OpenAIAPIKey}"
+        }
+
+  # ============================================
+  # S3 Bucket for Backups
+  # ============================================
+  ChatbotBackupBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub 'chatbot-backups-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldBackups
+            Status: Enabled
+            ExpirationInDays: 30
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Name
+          Value: ChatbotBackups
+
+  # ============================================
+  # EC2 Instance
+  # ============================================
+  ChatbotEC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !FindInMap [RegionMap, !Ref 'AWS::Region', AMI]
+      KeyName: !Ref KeyPairName
+      IamInstanceProfile: !Ref ChatbotInstanceProfile
+      NetworkInterfaces:
+        - AssociatePublicIpAddress: true
+          DeviceIndex: '0'
+          GroupSet:
+            - !Ref ChatbotSecurityGroup
+          SubnetId: !Ref PublicSubnet
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -e
+          
+          # Log output
+          exec > >(tee /var/log/user-data.log)
+          exec 2>&1
+          
+          echo "Starting initialization..."
+          
+          # Update system
+          apt-get update
+          apt-get upgrade -y
+          
+          # Install dependencies
+          apt-get install -y python3 python3-pip python3-venv git nginx nodejs npm awscli
+          
+          # Install PM2
+          npm install -g pm2
+          
+          # Create ubuntu user directories
+          mkdir -p /home/ubuntu/chatbots
+          mkdir -p /home/ubuntu/chatbots/logs
+          mkdir -p /home/ubuntu/chatbots/databases
+          mkdir -p /home/ubuntu/chatbots/configs
+          
+          # Get API keys from Secrets Manager
+          REGION=${AWS::Region}
+          SECRET_ID=${ChatbotAPIKeys}
+          SECRET_JSON=$(aws secretsmanager get-secret-value --secret-id $SECRET_ID --region $REGION --query SecretString --output text)
+          ANTHROPIC_KEY=$(echo $SECRET_JSON | python3 -c "import sys, json; print(json.load(sys.stdin)['anthropic_key'])")
+          OPENAI_KEY=$(echo $SECRET_JSON | python3 -c "import sys, json; print(json.load(sys.stdin)['openai_key'])")
+          
+          # Create environment file
+          cat > /home/ubuntu/.env << EOF
+          export ANTHROPIC_API_KEY="$ANTHROPIC_KEY"
+          export OPENAI_API_KEY="$OPENAI_KEY"
+          export AWS_DEFAULT_REGION="${AWS::Region}"
+          export BACKUP_BUCKET="${ChatbotBackupBucket}"
+          EOF
+          
+          # Add to bashrc
+          echo "source ~/.env" >> /home/ubuntu/.bashrc
+          
+          # Clone repositories
+          cd /home/ubuntu/chatbots
+          git clone https://github.com/prcodex/how-to-talk-to-an-llm.git
+          git clone https://github.com/prcodex/learning-lesson-2-rag.git
+          git clone https://github.com/prcodex/lesson-3-context-aware-chatbot.git
+          
+          # Create virtual environment
+          python3 -m venv /home/ubuntu/chatbots/venv
+          source /home/ubuntu/chatbots/venv/bin/activate
+          
+          # Install Python packages
+          pip install --upgrade pip
+          pip install anthropic openai gradio tiktoken python-dotenv lancedb numpy pandas boto3
+          
+          # Set permissions
+          chown -R ubuntu:ubuntu /home/ubuntu/chatbots
+          chown ubuntu:ubuntu /home/ubuntu/.env
+          
+          # Signal completion
+          echo "Initialization complete!"
+          
+      Tags:
+        - Key: Name
+          Value: ChatbotServer
+        - Key: Project
+          Value: AI-Chatbots
+        - Key: Environment
+          Value: Production
+
+  # ============================================
+  # Elastic IP
+  # ============================================
+  ChatbotEIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: ChatbotEIP
+
+  ChatbotEIPAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      InstanceId: !Ref ChatbotEC2Instance
+      EIP: !Ref ChatbotEIP
+
+  # ============================================
+  # CloudWatch Alarms
+  # ============================================
+  HighCPUAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Alert when CPU exceeds 80%
+      MetricName: CPUUtilization
+      Namespace: AWS/EC2
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref ChatbotEC2Instance
+
+  LowDiskSpaceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Alert when disk space is low
+      MetricName: DiskSpaceUtilization
+      Namespace: CWAgent
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 90
+      ComparisonOperator: GreaterThanThreshold
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref ChatbotEC2Instance
+
+# ============================================
+# OUTPUTS
+# ============================================
+Outputs:
+  PublicIP:
+    Description: Public IP address of the chatbot server
+    Value: !Ref ChatbotEIP
+    Export:
+      Name: !Sub '${AWS::StackName}-PublicIP'
+
+  SSHCommand:
+    Description: SSH command to connect to the instance
+    Value: !Sub 'ssh -i ${KeyPairName}.pem ubuntu@${ChatbotEIP}'
+
+  ChatbotURLs:
+    Description: URLs for accessing the chatbots
+    Value: !Sub |
+      Basic Chatbot: http://${ChatbotEIP}/basic/
+      RAG System: http://${ChatbotEIP}/rag/
+      Memory Chatbot: http://${ChatbotEIP}/memory/
+
+  BackupBucket:
+    Description: S3 bucket for backups
+    Value: !Ref ChatbotBackupBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-BackupBucket'
+
+  SecretARN:
+    Description: ARN of the secret containing API keys
+    Value: !Ref ChatbotAPIKeys
+    Export:
+      Name: !Sub '${AWS::StackName}-SecretARN'
